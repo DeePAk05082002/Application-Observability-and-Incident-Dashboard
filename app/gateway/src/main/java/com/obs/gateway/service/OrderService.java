@@ -48,9 +48,11 @@ public class OrderService {
         String orderId = "ord-" + UUID.randomUUID();
 
         if (simulationState.isDependencyFailure()) {
-            StructuredLogger.error(log, "DependencyUnavailableException", "checkout",
+            String message = "Simulated dependency failure: inventory unavailable";
+            inventoryClient.recordSimulatedFailure(message);
+            StructuredLogger.error(log, "InventoryUnavailableException", "checkout",
                     "Simulated dependency failure: inventory unavailable for order {}", orderId);
-            throw new InventoryUnavailableException("Simulated dependency failure: inventory unavailable");
+            throw new InventoryUnavailableException(message);
         }
 
         try {

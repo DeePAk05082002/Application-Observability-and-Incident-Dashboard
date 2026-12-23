@@ -1,0 +1,54 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: docker-app-logs
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+    relabel_configs:
+      # Only ship logs from this compose project's application services.
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_project"]
+        regex: "observability"
+        action: keep
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        regex: "(gateway|inventory|incident-api)"
+        action: keep
+      - source_labels: ["__meta_docker_container_name"]
+        regex: "/(.*)"
+        target_label: "container"
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label: "compose_service"
+      - source_labels: ["__meta_docker_container_log_stream"]
+        target_label: "stream"
+    pipeline_stages:
+      - docker: {}
+      - json:
+          expressions:
+            service: service
+            env: env
+            level: level
+            logger: logger
+            trace_id: trace_id
+            span_id: span_id
+            request_id: request_id
+            error_type: error_type
+            operation: operation
+      - labels:
+          service:
+          env:
+          level:
+      - structured_metadata:
+          trace_id:
+          span_id:
+          request_id:
+          logger:
+          error_type:
+          operation:
