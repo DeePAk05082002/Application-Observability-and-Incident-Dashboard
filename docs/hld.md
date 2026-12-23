@@ -1,7 +1,7 @@
 # High-Level Design (HLD) — Application Observability and Incident Dashboard
 
 > Companion docs: `implementation-plan.md` (roadmap), `lld.md` (detailed design).
-> Status: Draft · Branch: `dev`
+> Status: Implemented · Branch: `dev`
 
 ---
 
@@ -33,8 +33,8 @@ real production traffic, long-term cold storage.
 
 ### External/supporting systems (self-hosted in Compose)
 
-OpenTelemetry Collector, Prometheus, Alertmanager, Loki, Tempo, Grafana, PostgreSQL,
-cAdvisor, the sample application (`gateway`, `inventory`), the incident API, and the
+OpenTelemetry Collector, Prometheus, Alertmanager, Loki, Tempo, Grafana, Promtail,
+PostgreSQL, the sample application (`gateway`, `inventory`), the incident API, and the
 React UI.
 
 ### System context diagram
@@ -42,7 +42,7 @@ React UI.
 ```text
         +-----------+                          +-------------------+
         |  Browser  |-----> React UI --------->|  Incident API     |
-        +-----------+       (8088)      |      |  (8082)           |
+        +-----------+       (8088 nginx)       |  (8082)           |
              |                          |      +---------+---------+
              |                          v                |
              |                     +---------+           v
@@ -54,16 +54,24 @@ React UI.
    Prometheus        Tempo           Loki             | webhook
      (9090)          (3200)          (3100)      Alertmanager
         ^              ^              ^            (9093)
-        | scrape       | OTLP         | logs          ^
-        |         +----+--------------+-----+          | rules
-        +---------|  OpenTelemetry Collector |---------+
-                  |  (4317 gRPC / 4318 HTTP) |
-                  +-------------+-------------+
-                                ^ OTLP
-                    +-----------+-----------+
-                    |   Sample application  |
-                    |  gateway -> inventory |
-                    +-----------------------+
+        | scrape       | OTLP traces  | JSON logs      ^
+        |              |              |                | rules
+   +----+----+    +----+--------------+-----+          |
+   | app     |    |  OpenTelemetry Collector |---------+
+   | metrics |    | (4317 gRPC / 4318 HTTP)  |
+   | + stats |<---| docker_stats -> :8889    |
+   +----^----+    +-------------+------------+
+        |                       ^ OTLP
+        |                       |
+        |         +-------------+-------------+
+        |         |  gateway -> inventory      |
+        |         |  (W3C traceparent)         |
+        |         +-------------+-------------+
+        |                       | stdout JSON
+        |                +------+------+
+        +--- /actuator/  |  Promtail   |--> Loki
+             prometheus   | (Docker SD) |
+                          +-------------+
 ```
 
 ---
@@ -74,8 +82,8 @@ The system is a 5-layer pipeline with clear component boundaries:
 
 | Layer | Components | Responsibility |
 |-------|-----------|----------------|
-| 1. Instrumented workloads | `gateway`, `inventory` | Emit OTLP traces/metrics/logs; simulation endpoints |
-| 2. Telemetry pipeline | OTel Collector | Receive, process, batch, route telemetry |
+| 1. Instrumented workloads | `gateway`, `inventory`, `incident-api` | Emit OTLP traces (sample app), Prometheus metrics, JSON logs; simulation endpoints |
+| 2. Telemetry pipeline | OTel Collector (traces + container stats), Promtail (logs) | Receive, process, batch, route telemetry |
 | 3. Storage/backends | Prometheus, Loki, Tempo | Store time series, logs, traces (sources of truth) |
 | 4. Visualization & alerting | Grafana, Prometheus rules, Alertmanager | Dashboards, rule evaluation, alert routing |
 | 5. Application management plane | Incident API, PostgreSQL, React UI | Services registry, alerts, error groups, incidents, timeline |
@@ -89,24 +97,29 @@ query strings), never copies of telemetry payloads.
 ## 4. Component Responsibilities
 
 ### 4.1 Sample application (`gateway`, `inventory`)
-- `gateway` exposes public endpoints (`/api/orders`, `/api/checkout`, `/healthz`) and
-  calls `inventory`; `inventory` calls a simulated/persistent dependency.
-- Common module provides: OTel Java agent config, structured JSON logging with MDC
-  trace context, request metrics (counter + histogram), simulation filters.
+- `gateway` exposes public endpoints (`/api/orders`, `/api/checkout`, `/actuator/health`)
+  and calls `inventory`; `inventory` exposes `/inventory/reserve` with a simulated
+  `db.query` span.
+- Common module provides: OTel Java SDK config (manual spans, W3C propagator, OTLP gRPC
+  exporter), structured JSON logging with MDC trace context, request metrics
+  (Micrometer counter/histogram/gauge), route normalization, simulation filters.
 - Failure simulation: error-rate injection, latency injection, dependency failure, and
-  health-endpoint disable.
+  reset (`/simulate/*` on gateway).
 
-### 4.2 OpenTelemetry Collector
-- Receivers: OTLP gRPC/HTTP.
-- Processors: `memory_limiter`, `batch`, `resource` (environment enrichment),
-  `attributes` (strip sensitive fields).
-- Exporters: Prometheus-compatible scrape endpoint (metrics), OTLP → Tempo (traces),
-  Loki exporter (logs).
+### 4.2 OpenTelemetry Collector and Promtail
+- Collector receivers: `otlp` gRPC/HTTP (traces) and `docker_stats` (Docker Engine API
+  container CPU/memory for `gateway`, `inventory`, `incident-api`).
+- Collector processors: `memory_limiter`, `batch`, `resource` (environment enrichment),
+  `attributes` (strip sensitive headers).
+- Collector exporters: `otlp/tempo` (traces) and a Prometheus exporter on `:8889`
+  (container metrics).
+- Promtail discovers the compose project's app containers through the Docker socket,
+  extracts JSON fields (`service`, `env`, `level`, `trace_id`, ...) and pushes to Loki.
 - Decouples app instrumentation from backend specifics.
 
 ### 4.3 Prometheus
-- Scrapes the collector's Prometheus exporter, app `/actuator/prometheus` fallback, and
-  cAdvisor.
+- Scrapes `gateway`, `inventory`, and `incident-api` at `/actuator/prometheus`, plus the
+  Collector's `:8889` Prometheus exporter for container CPU/memory.
 - Evaluates alert rules loaded from version-controlled `alerts.yml`.
 - Serves PromQL to Grafana.
 
@@ -116,13 +129,17 @@ query strings), never copies of telemetry payloads.
   webhook.
 
 ### 4.5 Loki / Tempo
-- Loki stores indexed, label-based logs (labels: service, env, level; trace_id in
-  structured metadata for lookup).
-- Tempo stores OTLP traces; Grafana links trace ↔ logs via trace ID.
+- Loki stores indexed, label-based logs (labels: `service`, `env`, `level`; `trace_id`,
+  `span_id`, `request_id`, `logger`, `error_type`, `operation` in structured metadata) with
+  7-day retention.
+- Tempo stores OTLP traces with 72-hour retention; Grafana links trace ↔ logs via
+  `trace_id` derived fields and Tempo's `tracesToLogsV2` configuration.
 
 ### 4.6 Grafana
-- Provisioned datasources (Prometheus, Loki, Tempo, Alertmanager) and dashboards:
-  service health, RED metrics, resource usage, latency percentiles, alert status.
+- Provisioned datasources (Prometheus default, Loki, Tempo with trace↔log correlation)
+  and dashboard `Application Observability — Overview` (uid `obs-overview`):
+  up/firing alerts, RED metrics, latency percentiles, dependency calls, container
+  CPU/memory, Loki logs, Tempo traces, active alerts.
 - Provides deep links into logs/traces used by the React UI.
 
 ### 4.7 Incident API
@@ -142,13 +159,14 @@ query strings), never copies of telemetry payloads.
 
 ### 5.1 Telemetry ingestion
 ```text
-gateway/inventory --OTLP(gRPC)--> Collector
-  metrics --> prometheus exporter endpoint <--scrape-- Prometheus
-  traces  --> OTLP --> Tempo
-  logs    --> lokiexporter --> Loki
+gateway/inventory --OTLP(gRPC)--> Collector --otlp/tempo--> Tempo
+gateway/inventory --/actuator/prometheus--> Prometheus
+incident-api      --/actuator/prometheus--> Prometheus
+Collector docker_stats --:8889--> Prometheus (scrape)
+gateway/inventory/incident-api --stdout JSON--> Promtail --> Loki
 ```
 Context propagation uses W3C `traceparent`; a single `trace_id` is preserved from
-`gateway` → `inventory` → dependency, and stamped on all log lines.
+`gateway` → `inventory` → simulated `db.query`, and appears on all correlated log lines.
 
 ### 5.2 Alert → incident
 ```text
@@ -190,13 +208,14 @@ read-only into containers.
 | alertmanager | 9093 | |
 | loki | 3100 | |
 | tempo | 3200 (HTTP query) | OTLP receiver on 4317 |
-| otel-collector | 4317 / 4318 / 8889 | OTLP in / scrape out |
+| otel-collector | 4317 / 4318 / 8889 | OTLP trace in / container-metrics Prometheus exporter; read-only Docker socket mount |
+| promtail | — | Docker socket log discovery; pushes JSON logs to Loki |
 | postgres | 5432 | demo creds from `.env` |
-| cadvisor | 8085 (host) | container CPU/mem metrics |
 
-Startup order: Postgres → backends (Loki/Tempo/Prometheus) → Collector → apps → API →
-UI/Grafana. Compose healthchecks gate readiness; apps tolerate exporter/backend
-downtime (async OTel export).
+Startup order: Postgres → backends (Loki/Tempo) → Collector/Prometheus/Alertmanager →
+apps → API → UI/Grafana. Compose healthchecks gate readiness; `verify-stack.sh` retries
+readiness for slow starters (Loki/Tempo). Apps tolerate collector/backend downtime
+(async OTel export).
 
 ---
 
@@ -206,7 +225,7 @@ downtime (async OTel export).
 |------|-------------|------------------|
 | Metrics | Prometheus TSDB | 15 days (configurable) |
 | Logs | Loki | 7 days |
-| Traces | Tempo | 24–72 hours |
+| Traces | Tempo | 72 hours |
 | Incidents, alerts, error groups, timeline | PostgreSQL | indefinite (demo) |
 
 - Telemetry retention is a demo configuration; documented as not production-tuned.
@@ -221,8 +240,10 @@ downtime (async OTel export).
 - No secrets in source/logs/traces/screenshots. `.env.example` only; real `.env` ignored.
 - Collector `attributes` processor drops auth headers / PII; sample app never logs
   request bodies or sensitive payloads.
-- Webhook endpoint restricted to the compose network and/or shared secret header.
-- Demo credentials explicitly documented as local-only.
+- Webhook endpoint accepts a shared token as `Authorization: Bearer` (Alertmanager config)
+or `X-Webhook-Token`; demo credentials/token are explicitly local-only.
+- Promtail and Collector mount `/var/run/docker.sock` read-only for local discovery/stats;
+documented as a local-demo privilege not suitable for untrusted hosts.
 
 ### Reliability
 - Telemetry export is asynchronous/batched; a backend or dashboard outage does not
@@ -239,7 +260,8 @@ downtime (async OTel export).
 - New services onboard by adding instrumentation + a scrape target; no redesign.
 - Component boundaries (workload → pipeline → storage → visualization → management
   plane) allow independent scaling/replacement (e.g., swap Loki for another backend).
-- Collector is the single choke point that can be horizontally scaled if needed.
+- Collector and Promtail are independent pipeline components; Prometheus/Loki/Tempo can
+scale or be swapped behind their APIs.
 
 ### Maintainability
 - Infrastructure/alert/dashboard config is version-controlled (`observability/`).
@@ -252,8 +274,9 @@ downtime (async OTel export).
 
 | Decision | Alternative | Why |
 |----------|-------------|-----|
-| Java 21 + Spring Boot | Go / Node.js (spec) | Accepted override; single backend language, mature OTel Java agent |
-| OTel Collector as hub | Direct app→backend exporters | App decoupled from storage; easier swaps |
+| Java 21 + Spring Boot | Go / Node.js (spec) | Accepted override; single backend language, mature OTel Java SDK and Spring ecosystem |
+| OTel Collector for traces + container stats | Direct app→Tempo exporters; cAdvisor | App decoupled from Tempo; `docker_stats` works with overlay2 and containerd image stores |
+| Promtail for logs | OTel Collector `lokiexporter` | No app-side log exporter; JSON stdout is already structured |
 | Tempo + Loki | Jaeger / Elasticsearch | Grafana-native, lightweight, matches spec |
 | PostgreSQL | SQLite | Spec-recommended, production-like, concurrent access |
 | Prometheus rules + Alertmanager | App-native evaluation | Required, well-understood; dedup handled at webhook |
@@ -278,7 +301,7 @@ downtime (async OTel export).
 
 ## 11. Risks
 
-- OTel Java agent / semconv version drift → pin versions, assert metrics in tests.
+- OTel Java SDK / semconv version drift → pin versions, assert metrics and span names in tests.
 - Loki/Tempo resource footprint in Compose → enforce retention, bound queries.
 - Alert flapping → `for:` windows + grouping + inhibition.
 - Duplicate webhook deliveries → unique constraint + idempotent upsert.

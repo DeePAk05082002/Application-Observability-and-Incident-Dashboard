@@ -1,0 +1,76 @@
+groups:
+  - name: application-observability
+    rules:
+      # Runbook: docs/incident-response.md#high-error-rate
+      # 5xx ratio over the last 2 minutes exceeds 5% for a service.
+      - alert: HighErrorRate
+        expr: |
+          sum by (service) (rate(app_http_requests_total{status_code=~"5.."}[2m]))
+          /
+          clamp_min(sum by (service) (rate(app_http_requests_total[2m])), 1e-9)
+          > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High 5xx error rate on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} has a 5xx error ratio above 5% for 2 minutes."
+          runbook_url: "http://localhost:3000/d/obs-overview"
+
+      # Runbook: docs/incident-response.md#high-latency-p95
+      # p95 request latency exceeds 1 second over a 5-minute window.
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, service) (rate(http_server_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p95 latency on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} p95 latency is above 1s for 5 minutes."
+          runbook_url: "http://localhost:3000/d/obs-overview"
+
+      # Runbook: docs/incident-response.md#service-down
+      # Prometheus cannot scrape a sample application service.
+      - alert: ServiceDown
+        expr: up{job=~"gateway|inventory"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: "{{ $labels.job }}"
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "Prometheus has been unable to scrape {{ $labels.job }} for more than 1 minute."
+          runbook_url: "http://localhost:3000/d/obs-overview"
+
+      # Runbook: docs/incident-response.md#no-telemetry
+      # An instrumented service is up but has not recorded any HTTP requests.
+      - alert: NoTelemetry
+        expr: |
+          sum by (service) (increase(app_http_requests_total[5m])) == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No request telemetry from {{ $labels.service }}"
+          description: "No HTTP request metrics have been recorded for {{ $labels.service }} in the last 5 minutes."
+          runbook_url: "http://localhost:3000/d/obs-overview"
+
+      # Runbook: docs/incident-response.md#high-memory
+      # Container memory working set exceeds 80% of its configured limit.
+      - alert: HighMemory
+        expr: |
+          max by (service) (container_memory_usage_total_bytes{service=~"gateway|inventory|incident-api"})
+          /
+          clamp_min(max by (service) (container_memory_usage_limit_bytes{service=~"gateway|inventory|incident-api"}), 1)
+          > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} container is using more than 80% of its memory limit."
+          runbook_url: "http://localhost:3000/d/obs-overview"

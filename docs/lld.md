@@ -1,9 +1,10 @@
 # Low-Level Design (LLD) — Application Observability and Incident Dashboard
 
-> Companion docs: `implementation-plan.md`, `hld.md`.
+> Companion docs: `implementation-plan.md`, `hld.md`, `api.md`.
+> Full endpoint reference (all services, schemas, status codes, examples): [`api.md`](api.md).
 > Stack: Java 21 + Spring Boot 3.3, PostgreSQL, React (Vite), OpenTelemetry, Collector,
 > Prometheus, Alertmanager, Loki, Tempo, Grafana, Docker Compose.
-> Status: Draft · Branch: `dev`
+> Status: Implemented · Branch: `dev`
 
 ---
 
@@ -11,8 +12,8 @@
 
 - **Names are contracts.** Metric names, log fields, span attributes, and service
   identities are documented here and used consistently across code, dashboards, alerts.
-- **Service identity** on every signal: `service.name` ∈ {`gateway`, `inventory`},
-  `deployment.environment` = `local`.
+- **Service identity** on every signal: `service.name` ∈ {`gateway`, `inventory`, `incident-api`}
+  (trace spans cover `gateway` and `inventory`), `deployment.environment` = `local`.
 - **No high-cardinality metric labels** (never user/request/trace IDs).
 - **Telemetry references, not payloads,** in PostgreSQL.
 - **Append-only timeline** for incident audit history.
@@ -28,68 +29,69 @@
 app/
 ├── pom.xml                     # parent, dependencyManagement
 ├── common/
-│   └── src/main/java/.../common/
+│   └── src/main/java/com/obs/common/
 │       ├── telemetry/
-│       │   ├── TelemetryConfig.java         # resource attrs, OTLP endpoints
-│       │   ├── HttpMetricsFilter.java       # request counter/histogram/active gauge
-│       │   ├── TraceContextFilter.java      # MDC: trace_id/span_id/request_id
-│       │   └── DependencyMetrics.java       # outbound call counter/histogram
-│       ├── logging/JsonLogEncoder.java      # structured JSON (Logback)
-│       └── simulation/
-│           ├── SimulationState.java         # AtomicInteger error%, delayMs, flags
-│           └── SimulationController.java    # /simulate/* (admin, local only)
+│       │   ├── TelemetryConfig.java         # Resource attrs, OTLP gRPC exporter, propagator, filters
+│       │   ├── TelemetryFilter.java         # SERVER spans, W3C extract, MDC trace_id/span_id/request_id, completion log
+│       │   ├── HttpMetricsFilter.java       # request counter/histogram/active gauge + app_errors_total
+│       │   ├── DependencyMetrics.java       # outbound call counter/histogram
+│       │   └── RouteNormalizer.java         # numeric/UUID/hex path segments -> {id}
+│       ├── logging/StructuredLogger.java    # JSON log fields error_type/operation
+│       └── simulation/SimulationState.java  # error rate, latency, dependencyFailure
 ├── gateway/
-│   └── src/main/java/.../gateway/
+│   └── src/main/java/com/obs/gateway/
 │       ├── GatewayApplication.java
-│       ├── api/{OrdersController,CheckoutController,HealthController}.java
-│       ├── client/InventoryClient.java      # RestClient + OTel + dep metrics
-│       └── service/OrderService.java
+│       ├── api/{OrdersController,CheckoutController,HealthController,GlobalExceptionHandler}.java
+│       ├── client/{InventoryClient,InventoryUnavailableException}.java  # RestClient + CLIENT span + dependency metrics
+│       ├── service/OrderService.java
+│       └── simulation/{SimulationController,FailureSimulationFilter}.java
 ├── inventory/
-│   └── src/main/java/.../inventory/
+│   └── src/main/java/com/obs/inventory/
 │       ├── InventoryApplication.java
-│       ├── api/{InventoryController,HealthController}.java
-│       └── repository/StockRepository.java  # simulated + latency/errors
+│       ├── api/{InventoryController,HealthController,InventoryExceptionHandler}.java
+│       └── repository/StockRepository.java  # stock state + simulated db.query span
 └── .../src/test/java/...                    # JUnit 5 tests
 ```
 
 ### 2.2 `incident-api/` (Spring Boot)
 
 ```text
-incident-api/src/main/java/.../incident/
+incident-api/src/main/java/com/obs/incident/
 ├── IncidentApiApplication.java
 ├── api/
-│   ├── ServiceController.java
-│   ├── AlertController.java
-│   ├── IncidentController.java
-│   ├── ErrorController.java
-│   ├── WebhookController.java
-│   └── dto/  (request/response records + validation annotations)
+│   ├── ServiceController.java, AlertController.java, IncidentController.java,
+│   │   ErrorController.java, WebhookController.java, ApiExceptionHandler.java
+│   └── dto/  (request/response records, validation)
+│   └── error/ (ConflictException, NotFoundException, UnauthorizedException, UnprocessableEntityException)
 ├── domain/
 │   ├── ServiceEntity, AlertEntity, IncidentEntity, IncidentEventEntity,
 │   │   ErrorGroupEntity, IncidentLinkEntity
 │   ├── IncidentStatus.java  (enum + transition table)
-│   ├── Severity.java        (INFO, WARNING, CRITICAL)
-│   └── IncidentService.java # state machine, timeline, links
-├── errors/
-│   ├── Fingerprinter.java   # normalization + sha256
-│   └── ErrorGroupService.java
-├── ingest/
-│   ├── AlertWebhookService.java  # dedup/upsert + auto-incident
-│   └── ErrorLogIngestor.java     # (optional) consume error logs
-├── repo/  (Spring Data JDBC / JdbcTemplate repositories)
-└── config/{SecurityConfig,WebConfig,CorsConfig}.java
+│   └── Severity.java        (INFO, WARNING, CRITICAL)
+├── service/
+│   ├── IncidentService.java, ServiceOverviewService.java, PrometheusClient.java
+│   ├── ErrorGroupService.java, Fingerprinter.java
+│   └── AlertWebhookService.java  # dedup/upsert + auto-incident
+├── repo/  (JdbcTemplate repositories + JsonSupport)
+└── config/WebConfig.java   (CORS for local UI)
 ```
 
-### 2.3 `ui/` (React + Vite)
+Flyway migrations: `src/main/resources/db/migration/V1__init.sql`,
+`V2__seed_services.sql`.
+
+### 2.3 `ui/` (React + Vite + TypeScript)
 
 ```text
-ui/src/
-├── main.tsx, App.tsx, router.tsx
-├── api/{client.ts, services.ts, incidents.ts, errors.ts, alerts.ts}
-├── pages/{ServiceOverview,ServiceDetail,IncidentList,IncidentDetail,ErrorGroupDetail}.tsx
-├── components/{ServiceCard,HealthBadge,Timeline,NoteForm,StatusTransition,LinkChips}.tsx
-├── types.ts
-└── hooks/{useServices,useIncidents,useTimeline}.ts
+ui/
+├── Dockerfile, nginx.conf          # vite build -> nginx; /api proxies to incident-api:8082
+└── src/
+    ├── main.tsx, App.tsx, api.ts, types.ts, format.ts, grafana.ts, styles.css
+    ├── components/HealthBadge.tsx
+    └── pages/
+        ├── ServicesPage.tsx, ServiceDetailPage.tsx
+        ├── IncidentsPage.tsx, IncidentDetailPage.tsx
+        ├── ErrorsPage.tsx, ErrorDetailPage.tsx
+        └── AlertsPage.tsx
 ```
 
 ---
@@ -106,76 +108,98 @@ ui/src/
 
 ### 3.2 Metrics
 
-All emitted via OTel Meter API converts to Prometheus names below. Reset/unit noted.
+Application metrics are produced with Micrometer (Prometheus registry) and scraped by
+Prometheus from `/actuator/prometheus`. Common tags add `service` and `env` to every
+series.
 
 | Prometheus metric | Type | Labels | Notes |
 |-------------------|------|--------|-------|
-| `app_http_requests_total` | counter | `service, method, route, status_code` | `route` is templated (e.g. `/api/orders/{id}`), never raw path |
-| `http_server_request_duration_seconds` | histogram | `service, method, route, status_code` | buckets `[.005,.01,.025,.05,.1,.25,.5,1,2.5,5,10]` |
-| `app_http_active_requests` | updowncounter | `service` | incremented/decremented in filter |
-| `app_errors_total` | counter | `service, error_type, operation` | domain errors (5xx, dependency failures) |
-| `app_dependency_calls_total` | counter | `service, dependency, outcome` | outcome ∈ `success,error,timeout` |
-| `app_dependency_duration_seconds` | histogram | `service, dependency` | outbound call latency |
-| `container_cpu_usage_seconds_total` | counter | (cadvisor) | resource usage |
-| `container_memory_working_set_bytes` | gauge | (cadvisor) | resource usage |
+| `app_http_requests_total` | counter | `service, env, method, route, status_code` | `route` is templated/normalized (e.g. `/api/orders/{id}`), never raw path/ID |
+| `http_server_request_duration_seconds` | histogram | `service, env, method, route, status_code` | Micrometer percentile/SLO buckets configured in `application.yml` |
+| `app_http_active_requests` | gauge | `service, env` | incremented/decremented in filter |
+| `app_errors_total` | counter | `service, env, error_type, operation` | records 5xx and simulated failures |
+| `app_dependency_calls_total` | counter | `service, env, dependency, outcome` | outcome ∈ `success,error` |
+| `app_dependency_duration_seconds` | histogram | `service, env, dependency` | outbound call latency |
 
-`HttpMetricsFilter` wraps every request: resolves templated route, records counter,
-histogram, and active gauge; maps status → `error_type` for 5xx; adds MDC IDs.
+Container metrics are produced by the Collector `docker_stats` receiver and scraped
+from `otel-collector:8889`; the `service` label comes from
+`com.docker.compose.service`:
+
+| Prometheus metric | Type | Labels | Notes |
+|-------------------|------|--------|-------|
+| `container_cpu_utilization_ratio` | gauge | `service, container_name, ...` | CPU usage ratio (`percent` unit on dashboard) |
+| `container_memory_usage_total_bytes` | gauge | `service, container_name, ...` | used by memory panel and `HighMemory` |
+| `container_memory_usage_limit_bytes` | gauge | `service, container_name, ...` | compose `mem_limit` (512MiB for app containers) |
+
+`HttpMetricsFilter` wraps every request: resolves the templated route, records counter,
+histogram, active gauge, and 5xx error counter; sets `obs.error_type` when available.
 
 ### 3.3 Structured log schema (JSON)
 
+Logback emits one JSON object per line (`LogstashEncoder`, `includeContext=false`, with
+`service`/`env` custom fields). Example:
+
 ```json
 {
-  "timestamp": "2026-12-22T10:15:30.123Z",
+  "timestamp": "2026-12-22T21:00:18.612Z",
   "level": "ERROR",
   "service": "gateway",
   "env": "local",
-  "logger": "c.g.g.service.OrderService",
-  "message": "Failed to reserve stock for order 123e4567-e89b-12d3-a456-426614174000",
-  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-  "span_id": "00f067aa0ba902b7",
-  "request_id": "req-7f3c",
+  "logger": "com.obs.gateway.service.OrderService",
+  "thread": "http-nio-8080-exec-5",
+  "message": "Simulated dependency failure: inventory unavailable for order ord-...",
+  "trace_id": "92a1e23acf8d2439448151b4586869e2",
+  "span_id": "7bdca5a8d7279706",
+  "request_id": "20d4e3...",
   "error_type": "InventoryUnavailableException",
-  "operation": "reserveStock",
-  "http_method": "POST",
-  "http_route": "/api/checkout",
-  "http_status": 503
+  "operation": "checkout"
 }
 ```
 
-- `trace_id`/`span_id` populated from OTel context via MDC (`TraceContextFilter`).
-- No request bodies, tokens, auth headers, or PII.
-- Severity mapping: `ERROR` for 5xx/domain failures, `WARN` for degraded/timeouts,
-  `INFO` for normal lifecycle, `DEBUG` off by default.
+- `TelemetryFilter` puts `trace_id`/`span_id` from the active OTel span and
+  `request_id` into MDC for the whole request, and logs an INFO completion line
+  (`HTTP {method} {route} -> {status} ({ms} ms)`) for non-actuator requests.
+- No request bodies, tokens, auth headers, or PII are logged.
+- Severity mapping: `ERROR` for 5xx/domain failures; `INFO` for normal lifecycle;
+  `DEBUG` off by default.
+- Promtail extracts `service`, `env`, `level`, `trace_id`, `span_id`, `request_id`,
+  `logger`, `error_type`, `operation` as labels/structured metadata for Loki queries.
 
 ### 3.4 Spans
 
-| Span name | Kind | Key attributes |
-|-----------|------|----------------|
-| `HTTP {method} {route}` | SERVER | `http.request.method`, `http.route`, `http.response.status_code` |
-| `inventory.reserve` | INTERNAL | `app.operation=reserve`, `app.dependency=inventory` |
-| `HTTP POST` (client) | CLIENT | propagated `traceparent`, `app.dependency=inventory` |
-| `db.query` | CLIENT/INTERNAL | `db.system`, `db.operation` |
+| Span name | Service | Kind | Key attributes |
+|-----------|---------|------|----------------|
+| `HTTP {method} {route}` | gateway / inventory | SERVER | `http.request.method`, `http.route`, `http.response.status_code`, `service.name`, `deployment.environment` |
+| `inventory.reserve` | gateway | CLIENT | `app.operation=reserve`, `app.dependency=inventory`, `http.response.status_code` |
+| `db.query` | inventory | INTERNAL | simulated database span |
 
-- Status = `ERROR` on exception/5xx; exception recorded (`recordException`).
-- Slow spans surfaced in Tempo/Grafana (> threshold p95 highlight).
+- W3C `traceparent` is extracted on incoming requests and injected into the
+  gateway → inventory call; a single `trace_id` spans all four spans.
+- Status = `ERROR` on exception/5xx or failed dependency call; exceptions recorded.
+- Collector drops sensitive headers (`authorization`, `cookie`, `x-webhook-token`,
+  `set-cookie`) before export to Tempo.
+- `incident-api` does not emit OTLP traces; it exposes metrics and JSON logs.
 
 ### 3.5 Simulation endpoints (gateway; local-only)
 
 | Endpoint | Effect |
 |----------|--------|
-| `POST /simulate/errors?rate=0.5` | Set error injection percentage (0–100) |
-| `POST /simulate/latency?ms=1500` | Add fixed delay to downstream call |
-| `POST /simulate/dependency-failure?enabled=true` | Force inventory/dependency failure |
-| `POST /simulate/reset` | Clear all simulation state |
-| `GET /simulate/state` | Current simulation state |
+| `POST /simulate/errors?rate=R` | Set error injection rate for `/api/**`. `R <= 1` is a fraction (`0.5` = 50%); `R > 1` is a percent (`50` = 50%); `0` disables. |
+| `POST /simulate/latency?ms=N` | Add fixed delay (`Thread.sleep`) to `/api/**` requests. |
+| `POST /simulate/dependency-failure?enabled=true` | Short-circuit checkout as inventory unavailable; records a failed `inventory.reserve` CLIENT span, `app_dependency_calls_total{outcome="error"}`, error log, HTTP 503. |
+| `POST /simulate/reset` | Clear all simulation state. |
+| `GET /simulate/state` | Current `{errorRatePercent, latencyMs, dependencyFailure}`. |
 
-State held in `SimulationState` (in-memory; documented as demo-only). Implemented as
-graceful `Filter`/interceptor so normal paths are unaffected when disabled.
+State is held in `SimulationState` (in-memory; resets on gateway restart). The
+`FailureSimulationFilter` runs after telemetry/metrics filters so faults are observable.
 
 ---
 
 ## 4. REST API Specification
+
+> This section is a design summary. The authoritative, exhaustive endpoint reference with
+> request/response examples for `gateway`, `inventory`, and `incident-api` is
+> [`api.md`](api.md).
 
 Base path `/api`. JSON only. Errors use one envelope:
 
@@ -304,7 +328,8 @@ CREATE TABLE error_groups (
   normalized_message TEXT NOT NULL,
   first_seen_at      TIMESTAMPTZ NOT NULL,
   last_seen_at       TIMESTAMPTZ NOT NULL,
-  occurrence_count   BIGINT NOT NULL DEFAULT 1
+  occurrence_count   BIGINT NOT NULL DEFAULT 1,
+  sample_trace_id    TEXT
 );
 
 CREATE TABLE incident_links (
@@ -313,11 +338,14 @@ CREATE TABLE incident_links (
   trace_id          TEXT,
   log_query         TEXT,
   error_fingerprint TEXT,
-  alert_id          UUID REFERENCES alerts(id)
+  alert_id          UUID REFERENCES alerts(id),
+  UNIQUE (incident_id, alert_id)
 );
 
 CREATE INDEX idx_alerts_fingerprint ON alerts(fingerprint);
+CREATE INDEX idx_alerts_service_status ON alerts(service_id, status);
 CREATE INDEX idx_incidents_status_severity ON incidents(status, severity);
+CREATE INDEX idx_incidents_service ON incidents(service_id);
 CREATE INDEX idx_incident_events_incident ON incident_events(incident_id, created_at, id);
 CREATE INDEX idx_error_groups_service ON error_groups(service_id);
 CREATE INDEX idx_incident_links_incident ON incident_links(incident_id);
@@ -420,70 +448,30 @@ mirrored in docs.
 
 ### 7.1 Prometheus rules (`observability/prometheus/alerts.yml`)
 
-```yaml
-groups:
-  - name: app-slo
-    rules:
-      - alert: HighErrorRate
-        expr: |
-          sum by (service) (rate(app_http_requests_total{status_code=~"5.."}[5m]))
-          / sum by (service) (rate(app_http_requests_total[5m])) > 0.05
-        for: 2m
-        labels: { severity: critical }
-        annotations:
-          summary: "High error rate on {{ $labels.service }}"
-          description: "5xx ratio > 5% for 2m"
-          runbook_url: "docs/incident-response.md#high-error-rate"
+Group `application-observability`, evaluated every 5s:
 
-      - alert: HighLatencyP95
-        expr: |
-          histogram_quantile(0.95,
-            sum by (le, service) (rate(http_server_request_duration_seconds_bucket[5m]))
-          ) > 1
-        for: 5m
-        labels: { severity: warning }
+| Rule | Condition | For | Severity |
+|------|-----------|-----|----------|
+| `HighErrorRate` | 5xx ratio over 2m > 5% | 2m | critical |
+| `HighLatencyP95` | p95 `http_server_request_duration_seconds` over 5m > 1s | 5m | warning |
+| `ServiceDown` | `up{job=~"gateway|inventory"} == 0` (adds `service` label from `job`) | 1m | critical |
+| `NoTelemetry` | `sum by (service) (increase(app_http_requests_total[5m])) == 0` | 5m | warning |
+| `HighMemory` | `container_memory_usage_total_bytes / container_memory_usage_limit_bytes > 0.8` per service, filtered to app services | 10m | warning |
 
-      - alert: ServiceDown
-        expr: up{job=~"gateway|inventory"} == 0
-        for: 1m
-        labels: { severity: critical }
-
-      - alert: NoTelemetry
-        expr: |
-          sum by (service) (rate(app_http_requests_total[5m])) == 0
-        for: 5m
-        labels: { severity: warning }
-
-      - alert: HighMemory
-        expr: |
-          container_memory_working_set_bytes{name=~".*gateway.*|.*inventory.*"}
-          / container_spec_memory_limit_bytes > 0.8
-        for: 10m
-        labels: { severity: warning }
-```
+Annotations include summary/description and a `runbook_url` pointing at the Grafana
+dashboard; rule comments reference the runbook sections in `docs/incident-response.md`.
+`HighMemory` uses the Collector `docker_stats` metric names and the compose
+`mem_limit` (512MiB) so thresholds are meaningful in the local demo.
 
 ### 7.2 Alertmanager (`alertmanager.yml`)
 
-```yaml
-route:
-  group_by: [alertname, service]
-  group_wait: 30s
-  group_interval: 5m
-  repeat_interval: 4h
-  receiver: incident-webhook
-inhibit_rules:
-  - source_matchers: [alertname="ServiceDown"]
-    target_matchers: [severity=~"warning|critical"]
-    equal: [service]
-receivers:
-  - name: incident-webhook
-    webhook_configs:
-      - url: http://incident-api:8082/api/webhooks/alertmanager
-        send_resolved: true
-        http_config:
-          headers:
-            X-Webhook-Token: ${WEBHOOK_TOKEN}
-```
+- `route`: `group_by: [alertname, service]`, `group_wait: 10s`,
+  `group_interval: 30s`, `repeat_interval: 5m`, receiver `incident-webhook`.
+- `webhook_configs`: `url: http://incident-api:8082/api/webhooks/alertmanager`,
+  `send_resolved: true`, `http_config.authorization` Bearer token `dev-webhook-token`
+  (must match `.env` `WEBHOOK_TOKEN`; incident-api also accepts `X-Webhook-Token`).
+- `inhibit_rules`: `ServiceDown` inhibits `HighErrorRate|HighLatencyP95|NoTelemetry`
+  with equal `service`.
 
 ---
 
@@ -491,68 +479,90 @@ receivers:
 
 ### 8.1 OTel Collector (`observability/otel-collector/config.yaml`)
 
-- `receivers.otlp` (grpc `:4317`, http `:4318`).
-- `processors`: `memory_limiter` (limit 256MiB), `batch` (5s / 512), `resource`
-  (set `deployment.environment=local`), `attributes` (delete auth/cookie headers).
-- `exporters`:
-  - `prometheus` on `:8889` (scrape target for Prometheus),
-  - `otlp` → `tempo:4317` (traces),
-  - `loki` → `http://loki:3100/loki/api/v1/push` with `loki.format=json`,
-    `loki.labels=[service, env, level]`.
-- `service.pipelines`: traces, metrics, logs each `[otlp] -> processors -> exporter`.
+- `receivers.otlp` (gRPC `:4317`, HTTP `:4318`) for traces.
+- `receivers.docker_stats` (Docker socket, API `1.41`, 10s interval) for container
+  CPU/memory of `gateway`, `inventory`, `incident-api`; maps
+  `com.docker.compose.service` → `service`.
+- `processors`: `memory_limiter` (512MiB), `batch` (1024 / 2s), `resource`
+  (`deployment.environment=${APP_ENV}`), `attributes` (delete sensitive request/response
+  headers).
+- `exporters`: `otlp/tempo` → `tempo:4317` (insecure gRPC); `prometheus` on `:8889`
+  (scraped by Prometheus job `otel-collector`).
+- Pipelines: `traces` (otlp → processors → otlp/tempo) and `metrics`
+  (docker_stats → processors → prometheus). Health check extension on `:13133`.
 
-### 8.2 Tempo (`tempo.yaml`)
-- `local` storage, retention `48h`, OTLP receiver `4317`, query HTTP `3200`.
+### 8.2 Promtail (`observability/promtail/promtail-config.yaml`)
 
-### 8.3 Loki (`loki-config.yaml`)
-- filesystem store, per-stream rate limit, retention `7d`.
-- Labels: `service`, `env`, `level`. `trace_id` kept in log body/structured metadata
-  for content-filter queries; never a Loki label (avoids cardinality explosion).
+- Docker service discovery via `/var/run/docker.sock`; keeps containers with
+  `com.docker.compose.project=observability` and
+  `com.docker.compose.service` ∈ `gateway|inventory|incident-api`.
+- JSON pipeline parses each log line and extracts labels `service`, `env`, `level`,
+  `compose_service` plus structured metadata (`trace_id`, `span_id`, `request_id`,
+  `logger`, `error_type`, `operation`).
+- Pushes to `http://loki:3100/loki/api/v1/push`.
 
-### 8.4 Prometheus (`prometheus.yml`)
-- scrape `otel-collector:8889` (metrics), `cadvisor:8080`, self.
-- `rule_files: [alerts.yml]`, `alerting.alertmanagers: [alertmanager:9093]`.
-- retention `15d`.
+### 8.3 Tempo (`tempo.yaml`)
+- `local` storage with WAL, retention `72h`, OTLP receiver from Collector, query HTTP
+  `:3200`. Readiness checked at `/ready`.
+
+### 8.4 Loki (`loki-config.yaml`)
+- filesystem store, single-binary mode, retention `7d` (`retention_enabled: true`),
+  TSDB schema v13.
+- Labels: `service`, `env`, `level`, `compose_service`, `container`, `stream` (plus
+  Promtail detected fields); `trace_id`/`span_id`/`request_id` are structured metadata,
+  never Loki labels (avoids cardinality explosion).
+
+### 8.5 Prometheus (`prometheus.yml`)
+- `scrape_interval` / `evaluation_interval`: 5s; `external_labels.env=local`.
+- Scrape jobs: `gateway:8080`, `inventory:8081`, `incident-api:8082` at
+  `/actuator/prometheus`, and `otel-collector:8889` for container metrics.
+- `rule_files: [/etc/prometheus/alerts.yml]`;
+  `alerting.alertmanagers: [alertmanager:9093]`; retention `15d`.
 
 ---
 
 ## 9. Grafana Provisioning
 
-Provisioned datasources: Prometheus (default), Loki, Tempo, Alertmanager. Trace↔log
-links: Tempo datasource → Loki `{service="$__span.tags.service.name"}` filter by
-`trace_id`.
+Provisioned datasources (`observability/grafana/provisioning/datasources/datasources.yml`):
+- `prometheus` (default) → `http://prometheus:9090`
+- `loki` → `http://loki:3100` with derived field `trace_id`
+  (`"trace_id":"([a-f0-9]+)"`) → Tempo datasource
+- `tempo` → `http://tempo:3200` with `tracesToLogsV2` (Loki, trace-ID filter,
+  ±5m span window) and node graph enabled.
 
-### Dashboards (JSON committed under `observability/grafana/dashboards/`)
+Dashboard provisioning scans `observability/grafana/dashboards/` every 30s (`allowUiUpdates:
+false`). Committed dashboard: **Application Observability — Overview** (uid
+`obs-overview`, 13 panels): Services Up, Firing Alerts, Request Rate, p95 Latency,
+Request Rate by Service, 5xx Error Ratio, Latency Percentiles (p50/p95/p99), Active
+Requests & Dependency Calls, Container CPU Utilization, Container Memory Usage, Loki
+Application Logs, Tempo Recent Traces, Alerts (firing/pending).
 
-| Dashboard | Panels |
-|-----------|--------|
-| Service Health | GET `/api/services` table (health, alerts, incidents); request rate; error rate; p50/p95/p99; CPU/mem; last telemetry |
-| RED per Service | rate: `sum(rate(app_http_requests_total{service="$service"}[5m]))`; errors: 5xx ratio; duration: `histogram_quantile` p50/p95/p99 |
-| Resource | cpu `rate(container_cpu_usage_seconds_total[5m])`; mem working set |
-| Logs | Loki explorer filtered by `service`/`level`/`trace_id` |
-| Traces | Tempo search + trace view with slow/failed highlight |
-| Alerts | Alertmanager firing/resolved table |
-
-Variable: `$service`, `$__range` time-range selector. Panels use `$__rate_interval`.
-
----
+Template variable `$service` (Prometheus `label_values(app_http_requests_total, service)`,
+multi-select, all = `.*`). Browser time range drives all panels.
 
 ## 10. React UI Design
 
-Routes:
-- `/` → ServiceOverviewPage: fetches `/api/services`, renders `ServiceCard` grid with
-  `HealthBadge` (explicit color + label + reason tooltip).
-- `/services/:id` → ServiceDetailPage: summary + embedded Grafana panels (iframe/link)
-  + related alerts/incidents.
-- `/incidents` → IncidentListPage (filters status/severity).
-- `/incidents/:id` → IncidentDetailPage: header (severity/status/owner), `StatusTransition`
-  control (only legal next states enabled), `NoteForm`, `Timeline`, `LinkChips`
-  (trace → `grafana/d/tempo` deep link; fingerprint → error detail; alert → Grafana).
-- `/errors` and `/errors/:fingerprint` → group metadata, count, first/last seen,
-  representative log query link, trace IDs.
+Served by nginx at `http://localhost:8088`; `/api/*` is reverse-proxied to
+`incident-api:8082`, SPA routes fall back to `index.html`.
 
-State: lightweight hooks (`useFetch`) + typed API client; optimistic-free (refetch after
-mutation). No global store required.
+Routes (react-router):
+- `/` → `ServicesPage`: `/api/services` cards with explicit `HealthBadge`, error rate,
+  p95 latency, active alerts/open incidents.
+- `/services/:id` → `ServiceDetailPage`: health summary, related alerts/incidents/error
+  groups, Grafana deep links.
+- `/incidents` → `IncidentsPage`: status/severity/service filters, manual incident
+  creation, list with links to detail.
+- `/incidents/:id` → `IncidentDetailPage`: status transitions limited to legal next
+  states, assignment, resolution summary form, note form, append-only timeline,
+  alert links and telemetry link chips (trace → Tempo/Grafana, fingerprint → error
+  detail).
+- `/errors`, `/errors/:fingerprint` → grouped errors list/detail with count, first/last
+  seen, representative log query and trace deep links.
+- `/alerts` → alert list with status/severity filters and service names.
+
+Typed API client (`src/api.ts`), shared types (`src/types.ts`), Grafana URL builder
+(`src/grafana.ts`, `VITE_GRAFANA_URL` baked at build time, default
+`http://localhost:3000`). State is local component state; mutations refetch detail.
 
 ---
 
@@ -565,7 +575,7 @@ Client -> gateway: POST /api/checkout (no traceparent -> new root trace)
   gateway -> inventory: POST /inventory/reserve (W3C traceparent propagated)
     inventory server span (child); db.query span; returns 200
   gateway records dependency success + request metrics; logs INFO with trace_id
-Trace in Tempo: HTTP POST /api/checkout -> HTTP POST /inventory/reserve -> db.query
+Trace in Tempo (4 spans): gateway SERVER HTTP POST /api/checkout -> gateway CLIENT inventory.reserve -> inventory SERVER HTTP POST /inventory/reserve -> inventory INTERNAL db.query
 ```
 
 ### 11.2 Failure -> alert -> incident
@@ -597,21 +607,29 @@ operator resolves with summary -> resolved_at set -> timeline preserved
 
 ## 13. Configuration & Environment
 
-`.env.example` keys:
+`.env.example` keys (all have local demo defaults):
 
 | Variable | Default | Used by |
 |----------|---------|---------|
+| `APP_ENV` | `local` | apps, collector/dashboards environment label |
 | `POSTGRES_DB/USER/PASSWORD` | `obs/obs/obs` | postgres, incident-api |
-| `INCIDENT_API_PORT` | `8082` | incident-api |
-| `WEBHOOK_TOKEN` | `dev-webhook-token` | alertmanager, incident-api |
-| `PROMETHEUS_URL` | `http://prometheus:9090` | incident-api health queries |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-collector:4317` | app, incident-api |
-| `GRAFANA_ADMIN_USER/PASSWORD` | `admin/admin` | grafana |
-| `GRAFANA_PUBLIC_URL` | `http://localhost:3000` | ui deep links |
-| `LOKI/RETENTION_*` | demo values | loki/tempo/prometheus |
+| `POSTGRES_PORT` | `5432` | postgres host port |
+| `WEBHOOK_TOKEN` | `dev-webhook-token` | incident-api webhook check; keep in sync with `observability/alertmanager/alertmanager.yml` |
+| `GRAFANA_ADMIN_USER/PASSWORD` | `admin/admin` | grafana admin |
+| `GATEWAY_PORT`, `INVENTORY_PORT`, `INCIDENT_API_PORT`, `UI_PORT` | `8080/8081/8082/8088` | host ports |
+| `GRAFANA_PORT`, `PROMETHEUS_PORT`, `ALERTMANAGER_PORT` | `3000/9090/9093` | host ports |
+| `LOKI_PORT`, `TEMPO_PORT` | `3100/3200` | host ports |
+| `OTLP_GRPC_PORT`, `OTLP_HTTP_PORT`, `OTEL_METRICS_PORT` | `4317/4318/8889` | collector host ports |
 
-Make targets: `make up`, `make down`, `make logs`, `make test` (unit), `make e2e`,
-`make traffic`, `make simulate-errors|latency|dependency-down|reset`.
+Compose sets internal URLs/labels: `INVENTORY_BASE_URL=http://inventory:8081`,
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317`, `PROMETHEUS_URL=http://prometheus:9090`,
+`DB_URL=jdbc:postgresql://postgres:5432/obs`, and UI build arg
+`VITE_GRAFANA_URL=http://localhost:${GRAFANA_PORT:-3000}`.
+
+Make targets: `make help`, `env`, `build`, `up`, `down`, `restart`, `reset`, `ps`,
+`logs`, `test` (`test-app`, `test-incident`), `verify`, `traffic`,
+`simulate-errors [RATE=]`, `simulate-latency [DELAY_MS=]`,
+`simulate-dependency-failure [ENABLED=]`, `reset-simulation`, `ingest-errors`.
 
 ---
 
@@ -621,7 +639,7 @@ Make targets: `make up`, `make down`, `make logs`, `make test` (unit), `make e2e
 |-------|---------|-------|
 | Unit (app) | JUnit 5, Mockito | filter metric names/labels, MDC population, simulation toggle, route templating |
 | Unit (API) | JUnit 5, MockMvc | DTO validation, error envelope, 404/409/422 paths, state transitions, fingerprint vectors, webhook dedup (replay creates one row) |
-| Integration | Testcontainers Postgres / compose | Flyway migrations, alert upsert unique constraint, timeline ordering, Prometheus queryable series |
+| Integration | Live compose stack | Flyway migrations, alert upsert unique constraint/dedup, timeline ordering, Prometheus series, Loki logs, Tempo spans, webhook pipeline |
 | E2E | compose + k6/shell | Scenarios A–E; alert fires; trace cross-service; logs↔trace by trace_id; recovery resolves |
 | Resilience | compose scripts | restart collector; stop backend; stop service; replay webhook |
 
