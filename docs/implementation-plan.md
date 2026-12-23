@@ -1,7 +1,7 @@
 # Implementation Plan — Application Observability and Incident Dashboard
 
 > Source requirement: `application_observability_incident_dashboard_problem_statement.md`
-> Status: Draft for review · Branch: `dev`
+> Status: Implemented · Branch: `dev`
 
 ---
 
@@ -25,11 +25,11 @@ end to end.
 
 | Area | Decision | Rationale |
 |------|----------|-----------|
-| Language | **Java 21 + Spring Boot 3.3** for sample app + incident API | Single language across backend; mature OTel Java agent/SDK and Spring ecosystem. **Note: deviates from spec §11 which lists Go or Node.js — accepted override.** |
+| Language | **Java 21 + Spring Boot 3.3** for sample app + incident API | Single language across backend; mature OTel Java SDK and Spring ecosystem. **Note: deviates from spec §11 which lists Go or Node.js — accepted override.** |
 | Sample services | `gateway` (public API) + `inventory` (downstream) | Gives a real cross-service trace `Client -> gateway -> inventory -> DB` |
-| Metrics | Prometheus (scraped from OTel Collector exporter) | Required by spec |
-| Logs | Loki (via OTel Collector `lokiexporter`) | Searchable, Grafana-native |
-| Traces | Tempo (via OTel Collector `otlp` exporter) | Grafana-native, cheap to run |
+| Metrics | Prometheus scraping app `/actuator/prometheus`, incident-api, and the Collector `docker_stats` exporter (`:8889`) | Required by spec; direct Micrometer scrape is simple and reliable |
+| Logs | Loki via **Promtail** (Docker stdout JSON) | Searchable, Grafana-native; avoids app-side log exporters |
+| Traces | Tempo via OTel Collector `otlp/tempo` exporter | Grafana-native, cheap to run |
 | Alerting | Prometheus rules + Alertmanager -> webhook to incident API | Required + dedup story |
 | Incident DB | **PostgreSQL** (Docker) | Spec-recommended; production-oriented |
 | Incident API | Java 21 + Spring Boot (Web, JDBC, Flyway migrations) | Small, testable, same language as app |
@@ -47,15 +47,16 @@ end to end.
 ### Components
 
 1. **Sample app** (`app/`)
-   - `gateway` service: `/healthz`, `/api/orders`, `/api/checkout`, `/api/simulate/*`.
-   - `inventory` service: `/healthz`, `/inventory/reserve`.
+   - `gateway` service: `/actuator/health`, `/api/orders`, `/api/checkout/{id}`, `/simulate/*`.
+   - `inventory` service: `/actuator/health`, `/inventory/stock/{sku}`, `/inventory/reserve`.
    - Structured JSON logs (Logback + SLF4J MDC) with `service`, `env`, `trace_id`, `span_id`, `request_id`.
-   - OTel Java agent (auto-instrumentation) + SDK for custom spans/metrics (OTLP/gRPC).
+   - OpenTelemetry Java SDK (manual spans, W3C propagation, OTLP/gRPC exporter) + Micrometer Prometheus metrics.
 2. **OTel Collector** (`observability/otel-collector/config.yaml`)
-   - Receivers: `otlp` (gRPC/HTTP).
-   - Processors: `batch`, `memory_limiter`, `resource` (env/service identity), `attributes` (drop sensitive fields).
-   - Exporters: `prometheus` (scrape endpoint) or `prometheusremotewrite`; `otlp` -> Tempo; `loki`.
-3. **Prometheus** — scrape collector/app + `cadvisor` for container CPU/mem; load `alerts.yml`.
+   - Receivers: `otlp` (gRPC/HTTP) and `docker_stats` (Docker Engine API → container CPU/memory for the app containers).
+   - Processors: `batch`, `memory_limiter`, `resource` (environment identity), `attributes` (drop sensitive headers).
+   - Exporters: `otlp/tempo` (traces) and `prometheus` on `:8889` (container metrics scrape endpoint).
+3. **Prometheus** — scrapes `gateway`, `inventory`, `incident-api` `/actuator/prometheus` and `otel-collector:8889`; loads `alerts.yml`.
+   **Promtail** ships stdout JSON logs from the compose project's app containers to Loki.
 4. **Alertmanager** — route to incident API webhook; grouping + inhibition to avoid storms.
 5. **Loki** — log storage/query.
 6. **Tempo** — trace storage; Grafana datasource.
@@ -66,12 +67,13 @@ end to end.
 ### Data flow
 
 ```
-gateway/inventory --OTLP--> Collector --+--> Prometheus (scrape /metrics)
-                                        +--> Tempo (otlp)
-                                        +--> Loki (logs)
+gateway/inventory --OTLP traces--> Collector --otlp--> Tempo
+Collector docker_stats --> Prometheus exporter :8889 <--scrape-- Prometheus
+gateway/inventory/incident-api /actuator/prometheus <--scrape-- Prometheus
+gateway/inventory/incident-api stdout JSON --> Promtail --> Loki
 Prometheus --rules--> Alertmanager --webhook--> Incident API --> Postgres
-Grafana <-- datasources (Prom, Tempo, Loki, Alertmanager)
-React UI <-- Incident API --> Postgres
+Grafana <-- datasources (Prometheus, Loki, Tempo)
+React UI <-- Incident API (via nginx /api proxy) --> Postgres
 ```
 
 ### Service identity contract (used everywhere)
@@ -96,15 +98,16 @@ This is the join key for log↔trace↔error↔incident correlation.
 │   ├── src/main/resources/db/migration/   # Flyway
 │   ├── src/test/
 │   └── pom.xml
-├── ui/                       # React + Vite (optional phase)
+├── ui/                       # React + Vite + nginx production image
 ├── observability/
 │   ├── otel-collector/config.yaml
 │   ├── prometheus/{prometheus.yml,alerts.yml}
 │   ├── alertmanager/alertmanager.yml
 │   ├── grafana/{provisioning,dashboards}
+│   ├── promtail/promtail-config.yaml
 │   ├── loki/loki-config.yaml
 │   └── tempo/tempo.yaml
-├── scripts/{generate-traffic.sh,simulate-errors.sh,simulate-latency.sh,simulate-dependency-failure.sh}
+├── scripts/{generate-traffic.sh,simulate-errors.sh,simulate-latency.sh,simulate-dependency-failure.sh,reset-simulation.sh,ingest-sample-errors.sh,verify-stack.sh}
 ├── loadtest/k6.js
 ├── docs/{architecture.md,incident-response.md,troubleshooting.md,implementation-plan.md}
 ├── dashboards/screenshots/
@@ -170,12 +173,13 @@ Unit-tested against real log samples.
 
 ### Metrics (OTel semantic conventions where possible)
 
-- `http_server_requests_total{service,method,route,status_code}`
+- `app_http_requests_total{service,env,method,route,status_code}`
 - `http_server_request_duration_seconds` (histogram)
-- `http_server_active_requests`
-- `app_dependency_calls_total{service,dependency,outcome}`
+- `app_http_active_requests`
+- `app_errors_total{service,env,error_type,operation}`
+- `app_dependency_calls_total{service,env,dependency,outcome}`
 - `app_dependency_duration_seconds`
-- `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes` (cAdvisor)
+- `container_cpu_utilization_ratio`, `container_memory_usage_total_bytes`, `container_memory_usage_limit_bytes` (Collector `docker_stats`, `service` label from compose service)
 
 > No high-cardinality labels (no user/request IDs in Prometheus).
 
@@ -207,61 +211,61 @@ Each milestone ends with a demoable gate. Durations assume the 8–12 week budge
 they can compress.
 
 ### M0 — Foundations (Week 1)
-- [ ] Finalize decisions in §2 (language, DB, UI scope).
-- [ ] Scaffold repo layout, `Makefile`, `.env.example`, `.gitignore`.
-- [ ] `docker-compose.yml` with Prometheus, Grafana, Loki, Tempo, Collector, Alertmanager, Postgres, cAdvisor.
-- [ ] `docs/architecture.md` with final diagram + port map.
+- [x] Finalize decisions in §2 (language, DB, UI scope).
+- [x] Scaffold repo layout, `Makefile`, `.env.example`, `.gitignore`.
+- [x] `docker-compose.yml` with Prometheus, Grafana, Loki, Tempo, Promtail, Collector, Alertmanager, Postgres, React UI (cAdvisor replaced by Collector `docker_stats`).
+- [x] `docs/architecture.md` with final diagram + port map.
 - **Gate:** `make up` brings the empty stack up; all UIs reachable.
 
 ### M1 — Sample app + instrumentation (Weeks 2–3)
-- [ ] `gateway` + `inventory` Spring Boot services with realistic endpoints.
-- [ ] OTel Java agent (auto-instrumentation) + SDK (manual spans/metrics); resource attrs `service.name`/env.
-- [ ] W3C context propagation gateway -> inventory (verify cross-service trace).
-- [ ] Structured JSON logs with trace/span/request IDs.
-- [ ] `/healthz` on both; simulation endpoints (`/simulate/errors`, `/simulate/latency`, `/simulate/dependency-failure`).
-- [ ] Unit tests for handlers + instrumentation.
+- [x] `gateway` + `inventory` Spring Boot services with realistic endpoints.
+- [x] OpenTelemetry Java SDK (manual spans + W3C propagation + OTLP exporter) and Micrometer metrics; resource attrs `service.name`/env.
+- [x] W3C context propagation gateway -> inventory (verify cross-service trace).
+- [x] Structured JSON logs with trace/span/request IDs.
+- [x] `/actuator/health` on both; simulation endpoints (`/simulate/errors`, `/simulate/latency`, `/simulate/dependency-failure`, `/simulate/reset`, `/simulate/state`).
+- [x] Unit tests for handlers + instrumentation.
 - **Gate:** traffic produces a 3-hop trace in Tempo and correlated logs in Loki.
 
 ### M2 — Telemetry pipeline (Weeks 3–4)
-- [ ] Collector receivers/processors/exporters; scrape config.
-- [ ] Prometheus scrapes metrics; verify all required series.
-- [ ] Loki + Tempo datasources in Grafana; retention configured + documented.
-- [ ] Add instrumentation guide to `docs/`.
+- [x] Collector receivers/processors/exporters; Promtail log shipping; Prometheus scrape config.
+- [x] Prometheus scrapes metrics; verify all required series.
+- [x] Loki + Tempo datasources in Grafana; retention configured + documented.
+- [x] Add instrumentation guide to `docs/`.
 - **Gate:** metrics/logs/traces all land in backends from a clean start.
 
 ### M3 — Dashboards (Weeks 5–6)
-- [ ] Grafana: service health overview (state, rate, error rate, p50/p95/p99, CPU/mem, last-seen).
-- [ ] Per-service RED + resource panels; time-range selector.
-- [ ] Health-state definition documented (explicit thresholds, not a colored dot).
-- [ ] Provisioned dashboards committed as JSON.
+- [x] Grafana: service health overview (up, firing alerts, rate, p95, error ratio, latency percentiles, active/dependency calls, CPU/mem, logs, traces, alerts) in `obs-overview.json`.
+- [x] Per-service RED + resource panels; time-range selector; service variable.
+- [x] Health-state definition documented (explicit thresholds, not a colored dot).
+- [x] Provisioned dashboards committed as JSON.
 - **Gate:** panels populate from generated traffic; health state matches rules.
 
 ### M4 — Alerting + error grouping (Weeks 7–8)
-- [ ] 5 alert rules + Alertmanager routing to webhook.
-- [ ] Incident API webhook with dedup `(fingerprint, startsAt)`.
-- [ ] Error fingerprinting + grouping; `/api/errors` + representative logs.
-- [ ] Alert lifecycle firing/resolved/acknowledged surfaced.
+- [x] 5 alert rules + Alertmanager routing to webhook.
+- [x] Incident API webhook with dedup `(fingerprint, startsAt)`.
+- [x] Error fingerprinting + grouping; `/api/errors` + representative logs.
+- [x] Alert lifecycle firing/resolved/acknowledged surfaced.
 - **Gate:** Scenario A fires HighErrorRate; duplicates do not create duplicate incidents.
 
 ### M5 — Incident management (Weeks 9–10)
-- [ ] Postgres schema + migrations.
-- [ ] All REST endpoints + validation + consistent errors.
-- [ ] State machine + append-only timeline/audit.
-- [ ] Auto-create incident from critical alert + manual create.
-- [ ] Unit + integration tests.
+- [x] Postgres schema + migrations.
+- [x] All REST endpoints + validation + consistent errors.
+- [x] State machine + append-only timeline/audit.
+- [x] Auto-create incident from critical alert + manual create.
+- [x] Unit + integration tests.
 - **Gate:** full incident lifecycle works via API with preserved timeline.
 
 ### M6 — UI + correlation (Weeks 10–11)
-- [ ] React UI: service overview, incident list, incident detail with timeline.
-- [ ] Deep links: error group -> trace; log -> trace; incident -> Grafana panels.
-- [ ] Document any correlation gaps visibly.
+- [x] React UI: service overview, incident list, incident detail with timeline.
+- [x] Deep links: error group -> trace; log -> trace; incident -> Grafana panels.
+- [x] Document any correlation gaps visibly.
 - **Gate:** US1–US4 satisfied through UI + Grafana.
 
 ### M7 — Failure testing, docs, polish (Weeks 11–12)
-- [ ] All 5 scenarios (A–E) scripted + reproducible from clean env.
-- [ ] k6 load test + resilience tests (collector restart, backend down, service down).
-- [ ] Screenshots for every required view; `docs/incident-response.md` walkthrough.
-- [ ] `README` setup/teardown, `docs/troubleshooting.md`.
+- [x] All 5 scenarios (A–E) scripted + reproducible from clean env.
+- [x] k6 load test + resilience tests (collector restart, backend down, service down).
+- [x] Screenshots for required views in `dashboards/screenshots/`; `docs/incident-response.md` walkthrough.
+- [x] `README` setup/teardown, `docs/troubleshooting.md`.
 - **Gate:** Definition of Done (§10) fully checked.
 
 ---
@@ -272,7 +276,7 @@ they can compress.
 |----------|---------|----------------|
 | A Elevated errors | `simulate-errors.sh` toggles error % | error counter/rate up, alert fires, errors grouped |
 | B High latency | `simulate-latency.sh` adds delay | p95/p99 up, latency alert fires, slow span visible |
-| C Dependency failure | `simulate-dependency-failure.sh` | failed spans, errors, trace points to `inventory`, health degraded |
+| C Dependency failure | `simulate-dependency-failure.sh` | failed CLIENT span + `app_dependency_calls_total{outcome="error"}`, 503 + error logs with `trace_id`, health degraded |
 | D Service unavailable | stop service / disable health | `up==0`, ServiceDown fires, recovery resolves alert |
 | E Recovery/resolution | run A then restore | incident lifecycle + timeline preserved |
 
@@ -289,7 +293,7 @@ Each script documents commands, expected dashboards, and evidence location.
 - **E2E:** traffic -> panels; trigger alert; open error group + trace; incident note;
   recovery; resolve; audit intact.
 - **Resilience:** restart collector, stop backend, stop service, repeated webhooks.
-- CI target: `make test` (unit) + `make e2e` (compose, optional in CI).
+- CI target: `make test` (unit) + `./scripts/verify-stack.sh` (live compose checks, optional in CI).
 
 ---
 
@@ -307,7 +311,7 @@ incident notes).
 
 | Risk | Mitigation |
 |------|------------|
-| OTel Java agent/exporter version churn | Pin agent + SDK versions; assert expected series in integration test |
+| OTel Java SDK/exporter version churn | Pin SDK/exporter versions; assert expected series in integration test |
 | Loki/Tempo cardinality + retention | Bounded queries, retention config, no high-card labels |
 | Alert flapping / storms | `for:` windows, grouping, inhibition |
 | Webhook duplicate incidents | Unique constraint `(fingerprint, starts_at)` |

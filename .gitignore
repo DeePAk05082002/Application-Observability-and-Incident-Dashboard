@@ -5,3 +5,8 @@ target/
 .vscode/
 *.iml
 .DS_Store
+
+.env
+ui/node_modules/
+ui/dist/
+*.pid

@@ -12,6 +12,8 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.servlet.HandlerMapping;
@@ -25,6 +27,8 @@ import java.util.UUID;
  * Populates trace_id / span_id / request_id / service / env for structured logs.
  */
 public class TelemetryFilter extends OncePerRequestFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(TelemetryFilter.class);
 
     private static final TextMapGetter<HttpServletRequest> REQUEST_GETTER = new TextMapGetter<>() {
         @Override
@@ -73,6 +77,7 @@ public class TelemetryFilter extends OncePerRequestFilter {
                 .startSpan();
 
         Throwable failure = null;
+        long startNanos = System.nanoTime();
         try (Scope ignored = extracted.with(span).makeCurrent()) {
             var spanContext = span.getSpanContext();
             if (spanContext.isValid()) {
@@ -95,6 +100,10 @@ public class TelemetryFilter extends OncePerRequestFilter {
             span.setAttribute("http.response.status_code", response.getStatus());
             if (failure == null && response.getStatus() >= 500) {
                 span.setStatus(StatusCode.ERROR, "HTTP " + response.getStatus());
+            }
+            if (!path.startsWith("/actuator")) {
+                long durationMs = (System.nanoTime() - startNanos) / 1_000_000;
+                log.info("HTTP {} {} -> {} ({} ms)", method, route, response.getStatus(), durationMs);
             }
             span.end();
             MDC.remove("trace_id");

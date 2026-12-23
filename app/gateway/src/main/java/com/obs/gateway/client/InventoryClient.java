@@ -41,6 +41,24 @@ public class InventoryClient {
         this.dependencyMetrics = dependencyMetrics;
     }
 
+    /**
+     * Records a failed inventory CLIENT span and dependency metrics for the
+     * dependency-failure simulation without making a network call.
+     */
+    public void recordSimulatedFailure(String message) {
+        Span clientSpan = tracer.spanBuilder("inventory.reserve")
+                .setSpanKind(SpanKind.CLIENT)
+                .setAttribute("app.operation", "reserve")
+                .setAttribute("app.dependency", "inventory")
+                .setAttribute("http.request.method", "POST")
+                .setAttribute("server.address", "inventory")
+                .startSpan();
+        clientSpan.setAttribute("app.error_type", "InventoryUnavailableException");
+        clientSpan.setStatus(StatusCode.ERROR, message);
+        clientSpan.end();
+        dependencyMetrics.recordCall("inventory", "error", Duration.ZERO);
+    }
+
     public ReserveResponse reserve(String sku, int quantity) {
         Span clientSpan = tracer.spanBuilder("inventory.reserve")
                 .setSpanKind(SpanKind.CLIENT)

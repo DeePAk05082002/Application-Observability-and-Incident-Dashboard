@@ -10,8 +10,10 @@ import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class OrderServiceTest {
@@ -25,7 +27,8 @@ class OrderServiceTest {
 
         assertThatThrownBy(() -> service.checkout("sku-001", 1))
                 .isInstanceOf(InventoryUnavailableException.class);
-        verifyNoInteractions(client);
+        verify(client).recordSimulatedFailure(anyString());
+        verify(client, never()).reserve("sku-001", 1);
     }
 
     @Test
